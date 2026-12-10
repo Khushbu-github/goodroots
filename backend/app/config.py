@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     admin_password: str = ""
     secret_key: str = ""
     upload_dir: str = "./uploads"
+    cors_origins: str = ""
 
     model_config = SettingsConfigDict(env_file=Path(__file__).resolve().parents[2] / ".env", extra="ignore")
 
