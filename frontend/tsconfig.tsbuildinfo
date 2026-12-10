@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/surveyquestions.ts","./src/vite-env.d.ts","./src/components/foodillustration.tsx","./src/components/footer.tsx","./src/components/siteheader.tsx","./src/pages/adminpage.tsx","./src/pages/homepage.tsx","./src/pages/progresspage.tsx","./src/pages/surveypage.tsx"],"version":"5.7.3"}
