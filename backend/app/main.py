@@ -1,29 +1,44 @@
+import base64
 import csv
+import hashlib
 import io
+import json
+import secrets
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Annotated
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request as UrlRequest, urlopen
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
-from sqlalchemy import inspect, select, text
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import issue_token, require_admin, validate_login
 from .config import settings
 from .database import Base, engine, get_db
-from .models import Document, Participant, SurveyResponse
-from .schemas import DocumentInfo, LoginRequest, SurveyResult, SurveySubmission, TokenResponse
+from .models import Document, GmailConnection, GmailOAuthState, Participant, SurveyResponse
+from .schemas import DocumentInfo, GmailSendRequest, LoginRequest, SurveyResult, SurveySubmission, TokenResponse
 from .scoring import (
     BARRIER_LABELS, CHANGE_LABELS, CORE_QUESTION_KEYS, HELPFUL_LABELS, SKILL_IMPROVEMENT_LABELS,
     QUESTION_DETAILS, category_scores, is_positive, score_answers,
 )
 
 Base.metadata.create_all(bind=engine)
+participant_columns = {column["name"] for column in inspect(engine).get_columns("participants")}
+with engine.begin() as connection:
+    if "email" not in participant_columns:
+        connection.execute(text("ALTER TABLE participants ADD COLUMN email VARCHAR(254)"))
+    if "phone_number" not in participant_columns:
+        connection.execute(text("ALTER TABLE participants ADD COLUMN phone_number VARCHAR(24)"))
 if "reflection" not in {column["name"] for column in inspect(engine).get_columns("survey_responses")}:
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE survey_responses ADD COLUMN reflection JSON"))
@@ -49,9 +64,79 @@ Admin = Annotated[dict, Depends(require_admin)]
 ALLOWED_FILES = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".csv", ".docx", ".xlsx"}
 ALLOWED_CATEGORIES = {"photographs", "attendance", "survey_results", "permissions", "letters", "reports", "other"}
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_FAILURES = 10
 login_failures: dict[str, tuple[float, int]] = {}
+
+
+def _gmail_is_configured() -> bool:
+    return bool(settings.google_client_id and settings.google_client_secret and settings.google_redirect_uri)
+
+
+def _require_gmail_config():
+    if not _gmail_is_configured():
+        raise HTTPException(status_code=503, detail="Gmail sending is not configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI.")
+
+
+def _token_cipher() -> Fernet:
+    if len(settings.secret_key) < 32:
+        raise HTTPException(status_code=503, detail="Set a SECRET_KEY of at least 32 characters before connecting Gmail.")
+    key_material = hashlib.sha256(b"health-awareness-gmail-token\0" + settings.secret_key.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(key_material))
+
+
+def _post_google_form(url: str, values: dict[str, str]) -> dict:
+    request = UrlRequest(
+        url,
+        data=urlencode(values).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            return json.loads(response.read())
+    except HTTPError as exc:
+        try:
+            details = json.loads(exc.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            details = {}
+        if details.get("error") == "invalid_grant":
+            raise HTTPException(status_code=409, detail="The Gmail connection expired or was revoked. Connect Gmail again.") from exc
+        raise HTTPException(status_code=502, detail="Google could not complete the Gmail request. Check the Google OAuth setup and try again.") from exc
+    except (URLError, TimeoutError) as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Google. Please try again.") from exc
+
+
+def _admin_gmail_redirect(result: str) -> str:
+    return f"{settings.app_frontend_url.rstrip('/')}/admin?gmail={result}"
+
+
+def _gmail_access_token(db: Session) -> str:
+    _require_gmail_config()
+    connection = db.get(GmailConnection, 1)
+    if not connection:
+        raise HTTPException(status_code=409, detail="Connect a Gmail account before sending.")
+    try:
+        refresh_token = _token_cipher().decrypt(connection.encrypted_refresh_token.encode("ascii")).decode("utf-8")
+    except InvalidToken as exc:
+        raise HTTPException(status_code=503, detail="The saved Gmail connection cannot be decrypted. Reconnect Gmail.") from exc
+    try:
+        token_data = _post_google_form("https://oauth2.googleapis.com/token", {
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        })
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            db.delete(connection)
+            db.commit()
+        raise
+    access_token = token_data.get("access_token")
+    if not access_token:
+        raise HTTPException(status_code=502, detail="Google did not return an access token. Reconnect Gmail and try again.")
+    return access_token
 
 
 @app.get("/health")
@@ -77,9 +162,17 @@ def submit_survey(payload: SurveySubmission, db: DB):
         raise HTTPException(status_code=409, detail="A baseline survey already exists for this participant ID.")
 
     if not participant:
-        participant = Participant(participant_code=code, audience=payload.audience)
+        participant = Participant(
+            participant_code=code,
+            audience=payload.audience,
+            email=payload.email,
+            phone_number=payload.phone_number,
+        )
         db.add(participant)
         db.flush()
+    else:
+        participant.email = payload.email
+        participant.phone_number = payload.phone_number
     response = SurveyResponse(
         participant_id=participant.id,
         stage=payload.stage,
@@ -219,6 +312,151 @@ def analytics(db: DB):
     }
 
 
+@app.get("/api/admin/gmail/status")
+def gmail_status(db: DB, _: Admin):
+    return {
+        "configured": _gmail_is_configured(),
+        "connected": db.get(GmailConnection, 1) is not None,
+    }
+
+
+@app.post("/api/admin/gmail/connect")
+def begin_gmail_connection(db: DB, _: Admin):
+    _require_gmail_config()
+    state = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    db.execute(delete(GmailOAuthState).where(GmailOAuthState.created_at < now - timedelta(minutes=10)))
+    db.add(GmailOAuthState(
+        state_hash=hashlib.sha256(state.encode("utf-8")).hexdigest(),
+        created_at=now,
+    ))
+    db.commit()
+    parameters = {
+        "client_id": settings.google_client_id,
+        "redirect_uri": settings.google_redirect_uri,
+        "response_type": "code",
+        "scope": GMAIL_SEND_SCOPE,
+        "access_type": "offline",
+        "include_granted_scopes": "true",
+        "prompt": "consent",
+        "state": state,
+    }
+    return {"authorization_url": f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(parameters)}"}
+
+
+@app.get("/api/admin/gmail/callback")
+def finish_gmail_connection(
+    db: DB,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
+    if not state:
+        raise HTTPException(status_code=400, detail="Gmail connection state is missing. Start the connection again from the coordinator dashboard.")
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    pending = db.get(GmailOAuthState, state_hash)
+    if not pending:
+        raise HTTPException(status_code=400, detail="Gmail connection state is invalid or already used. Start the connection again.")
+    created_at = pending.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    db.delete(pending)
+    db.commit()
+    if datetime.now(timezone.utc) - created_at > timedelta(minutes=10):
+        return RedirectResponse(_admin_gmail_redirect("expired"))
+    if error:
+        return RedirectResponse(_admin_gmail_redirect("denied"))
+    if not code or not _gmail_is_configured():
+        return RedirectResponse(_admin_gmail_redirect("failed"))
+    try:
+        token_data = _post_google_form("https://oauth2.googleapis.com/token", {
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "code": code,
+            "redirect_uri": settings.google_redirect_uri,
+            "grant_type": "authorization_code",
+        })
+        refresh_token = token_data.get("refresh_token")
+        existing = db.get(GmailConnection, 1)
+        if not refresh_token and not existing:
+            return RedirectResponse(_admin_gmail_redirect("failed"))
+        if refresh_token:
+            encrypted = _token_cipher().encrypt(refresh_token.encode("utf-8")).decode("ascii")
+            if existing:
+                existing.encrypted_refresh_token = encrypted
+                existing.connected_at = datetime.now(timezone.utc)
+            else:
+                db.add(GmailConnection(id=1, encrypted_refresh_token=encrypted))
+            db.commit()
+    except HTTPException:
+        return RedirectResponse(_admin_gmail_redirect("failed"))
+    return RedirectResponse(_admin_gmail_redirect("connected"))
+
+
+@app.delete("/api/admin/gmail/connection", status_code=204)
+def disconnect_gmail(db: DB, _: Admin):
+    connection = db.get(GmailConnection, 1)
+    if connection:
+        try:
+            refresh_token = _token_cipher().decrypt(connection.encrypted_refresh_token.encode("ascii")).decode("utf-8")
+            revoke_request = UrlRequest(
+                "https://oauth2.googleapis.com/revoke",
+                data=urlencode({"token": refresh_token}).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(revoke_request, timeout=10):
+                pass
+        except (HTTPError, URLError, TimeoutError, InvalidToken):
+            pass
+        db.delete(connection)
+        db.commit()
+
+
+@app.post("/api/admin/gmail/send")
+def send_gmail_message(payload: GmailSendRequest, db: DB, _: Admin):
+    access_token = _gmail_access_token(db)
+    people = db.scalars(select(Participant).where(Participant.participant_code.in_(payload.participant_codes))).all()
+    by_code = {person.participant_code: person for person in people}
+    if len(by_code) != len(payload.participant_codes):
+        raise HTTPException(status_code=404, detail="One or more selected participants could not be found.")
+    if any(not by_code[code].email for code in payload.participant_codes):
+        raise HTTPException(status_code=409, detail="Every selected participant needs an email address before sending.")
+    recipients = list(dict.fromkeys(by_code[code].email for code in payload.participant_codes if by_code[code].email))
+    if not recipients:
+        raise HTTPException(status_code=409, detail="No email recipients were found.")
+
+    message = EmailMessage()
+    message["To"] = recipients[0] if len(recipients) == 1 else "undisclosed-recipients:;"
+    if len(recipients) > 1:
+        message["Bcc"] = ", ".join(recipients)
+    message["Subject"] = payload.subject
+    message.set_content(payload.body)
+    raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    request = UrlRequest(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        data=json.dumps({"raw": raw_message}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            json.loads(response.read())
+    except HTTPError as exc:
+        if exc.code == 401:
+            connection = db.get(GmailConnection, 1)
+            if connection:
+                db.delete(connection)
+                db.commit()
+            raise HTTPException(status_code=409, detail="Gmail authorization is no longer valid. Connect Gmail again.") from exc
+        if exc.code == 403:
+            raise HTTPException(status_code=502, detail="Gmail rejected the send request. Check the Gmail API permission and account sending limits.") from exc
+        raise HTTPException(status_code=502, detail="Gmail could not send this message. Check the recipients and try again.") from exc
+    except (URLError, TimeoutError) as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Gmail. Please try sending again.") from exc
+    return {"sent_count": len(recipients)}
+
+
 @app.post("/api/admin/login", response_model=TokenResponse)
 def login(payload: LoginRequest, request: Request):
     now = datetime.now(timezone.utc).timestamp()
@@ -247,6 +485,8 @@ def list_participants(db: DB, _: Admin):
         result.append({
             "participant_code": person.participant_code,
             "audience": person.audience,
+            "email": person.email,
+            "phone_number": person.phone_number,
             "baseline_score": next((r.score for r in responses if r.stage == "baseline"), None),
             "post_score": next((r.score for r in responses if r.stage == "post"), None),
             "baseline_at": next((r.submitted_at for r in responses if r.stage == "baseline"), None),

@@ -48,6 +48,8 @@ export interface Analytics {
 export interface Participant {
   participant_code: string
   audience: Audience
+  email: string | null
+  phone_number: string | null
   baseline_score: number | null
   post_score: number | null
   baseline_at: string | null
@@ -74,6 +76,11 @@ export interface DocumentRecord {
   uploaded_at: string
 }
 
+export interface GmailStatus {
+  configured: boolean
+  connected: boolean
+}
+
 async function request<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
   const headers = new Headers(init.headers)
   if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -92,12 +99,17 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string):
 }
 
 export const api = {
-  submitSurvey: (payload: { participant_code: string; audience: Audience; stage: SurveyStage; answers: Answers; reflection?: PostReflection }) =>
+  submitSurvey: (payload: { participant_code: string; audience: Audience; email: string; phone_number: string; stage: SurveyStage; answers: Answers; reflection?: PostReflection }) =>
     request<{ message: string; score: number; stage: string; submitted_at: string }>('/surveys', { method: 'POST', body: JSON.stringify(payload) }),
   analytics: () => request<Analytics>('/analytics'),
   login: (username: string, password: string) => request<{ access_token: string }>('/admin/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   participants: (token: string) => request<Participant[]>('/admin/participants', {}, token),
   responses: (token: string) => request<ResponseRecord[]>('/admin/responses', {}, token),
+  gmailStatus: (token: string) => request<GmailStatus>('/admin/gmail/status', {}, token),
+  gmailConnect: (token: string) => request<{ authorization_url: string }>('/admin/gmail/connect', { method: 'POST' }, token),
+  gmailDisconnect: (token: string) => request<void>('/admin/gmail/connection', { method: 'DELETE' }, token),
+  gmailSend: (token: string, payload: { participant_codes: string[]; subject: string; body: string }) =>
+    request<{ sent_count: number }>('/admin/gmail/send', { method: 'POST', body: JSON.stringify(payload) }, token),
   documents: (token: string) => request<DocumentRecord[]>('/admin/documents', {}, token),
   upload: async (token: string, form: FormData) => {
     const headers = new Headers({ Authorization: `Bearer ${token}` })

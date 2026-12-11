@@ -13,8 +13,11 @@ The supplied prompt included the project requirements and the NFHS-5 figures use
 ## Run with Docker
 
 1. Copy `.env.example` to `.env` and set `ADMIN_PASSWORD` and `SECRET_KEY` to private values.
-2. Run `docker compose up --build`.
-3. Open `http://localhost:8080`. The API docs are at `http://localhost:8000/docs`.
+2. To enable direct Gmail sending, create a Google OAuth web client, enable the Gmail API, set its authorized redirect URI to `http://localhost:8000/api/admin/gmail/callback`, and add the client ID and secret to `.env`. The consent screen must include the `https://www.googleapis.com/auth/gmail.send` scope. Set `APP_FRONTEND_URL` to the site origin that coordinators use.
+3. Run `docker compose up --build`.
+4. Open `http://localhost:8080`. The API docs are at `http://localhost:8000/docs`.
+
+For local Vite development, set `APP_FRONTEND_URL=http://localhost:5173` and use the exact backend callback URL above as the Google OAuth redirect URI. For a deployed site, use HTTPS origins and register the exact deployed callback URL with Google. Google classifies `gmail.send` as a sensitive scope, so public deployment may require OAuth app verification. In OAuth Testing mode, refresh tokens for this scope expire after 7 days; add the coordinator as a test user and reconnect when needed, or complete Google's production verification before regular use. The Gmail refresh token is encrypted using `SECRET_KEY`; changing that key requires reconnecting the coordinator's Gmail account. See Google's [web server OAuth flow](https://developers.google.com/identity/protocols/oauth2/web-server), [Gmail API send guide](https://developers.google.com/workspace/gmail/api/guides/sending), and [Gmail API scopes](https://developers.google.com/workspace/gmail/api/auth/scopes).
 
 The default database configuration is for local demonstration only. Use strong secrets and a managed PostgreSQL service before deploying publicly. Uploaded documentation is stored in the `backend_uploads` Docker volume.
 
@@ -51,13 +54,13 @@ It starts a temporary SQLite-backed API and checks empty analytics, baseline/pos
 
 ## Survey model
 
-Each participant creates a short, self-chosen ID at baseline and reuses it for the post-program survey. The API stores no names, contact details, or medical records. A unique database constraint permits one submission per participant per stage. Post-program submission requires a matching baseline entry.
+Each participant creates a short, self-chosen ID and provides a required email address and phone number for future programme updates from the coordinator. Contact details are stored with the participant ID and visible to authenticated coordinators in the contact section. A coordinator connects a Gmail account, selects participants, writes a message, and sends it from the dashboard. No names or medical records are collected. A unique database constraint permits one submission per participant per stage. Post-program submission requires a matching baseline entry.
 
 Scores use 18 comparable items at baseline and post-programme: 10 applied nutrition and hygiene knowledge questions and 8 self-reported habits. Each item is scored against a rubric and the total is scaled to 100. Post-programme surveys add a reflection on learning participants feel is clearer, reported habit changes, confidence, helpful activities and barriers. Public analytics highlight lower-scoring baseline topics as areas for support and summarize follow-up feedback. Paired comparisons use participants who completed both stages. The dashboard shows actual responses only; it has no fabricated or demonstration data.
 
 ## Admin access
 
-`ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SECRET_KEY` are read only by the backend. The admin can inspect responses, download CSV, upload supported documentation files (PDF, common image formats, CSV, DOCX, XLSX), download, and delete uploaded files. Admin documents are served only through authenticated endpoints.
+`ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SECRET_KEY` are read only by the backend. The admin can inspect responses and contact details, connect a Gmail account and send messages to selected participants, download CSV, upload supported documentation files (PDF, common image formats, CSV, DOCX, XLSX), download, and delete uploaded files. Admin data and documents are served only through authenticated endpoints. Bulk messages use BCC so recipients do not see one another's email addresses.
 
 ## API overview
 
@@ -68,4 +71,4 @@ Scores use 18 comparable items at baseline and post-programme: 10 applied nutrit
 - `GET /api/admin/export.csv` — protected CSV export.
 - `/api/admin/documents` — protected documentation management.
 
-Database tables are created on API startup. For production, use managed migrations and configure HTTPS, backups, and an appropriately protected database.
+Database tables are created on API startup. Existing participant tables are upgraded on startup to add email and phone fields; previously collected participants will show no contact details until they submit again. For production, use managed migrations and configure HTTPS, backups, and an appropriately protected database.

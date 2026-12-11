@@ -86,7 +86,7 @@ try:
     assert status == 200 and empty["participant_count"] == 0 and empty["baseline_average"] is None
     print("PASS empty analytics uses no fabricated values")
 
-    post_first = {"participant_code": "TEST1", "audience": "school_child", "stage": "post", "answers": good_answers, "reflection": reflection}
+    post_first = {"participant_code": "TEST1", "audience": "school_child", "email": "participant@example.org", "phone_number": "+91 98765 43210", "stage": "post", "answers": good_answers, "reflection": reflection}
     status, _, _ = call("POST", "/api/surveys", post_first)
     assert status == 409
     print("PASS post survey requires a baseline")

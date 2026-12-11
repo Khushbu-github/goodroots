@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -67,6 +68,8 @@ class PostReflection(BaseModel):
 class SurveySubmission(BaseModel):
     participant_code: str = Field(min_length=4, max_length=24, pattern=r"^[A-Za-z0-9_-]+$")
     audience: Literal["school_child", "women_girls", "college_student"]
+    email: str = Field(min_length=6, max_length=254)
+    phone_number: str = Field(min_length=7, max_length=24)
     stage: Literal["baseline", "post"]
     answers: Answers
     reflection: PostReflection | None = None
@@ -75,6 +78,23 @@ class SurveySubmission(BaseModel):
     @classmethod
     def normalize_code(cls, value: str) -> str:
         return value.strip().upper()
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        email = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise ValueError("Enter a valid email address.")
+        return email
+
+    @field_validator("phone_number")
+    @classmethod
+    def normalize_phone_number(cls, value: str) -> str:
+        phone = value.strip()
+        compact = re.sub(r"[().\-\s]", "", phone)
+        if not re.fullmatch(r"\+?[0-9]{7,15}", compact):
+            raise ValueError("Enter a valid phone number with 7 to 15 digits.")
+        return phone
 
     @model_validator(mode="after")
     def validate_stage_fields(self):
@@ -96,6 +116,36 @@ class SurveyResult(BaseModel):
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=200)
+
+
+class GmailSendRequest(BaseModel):
+    participant_codes: list[str] = Field(min_length=1, max_length=100)
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=10000)
+
+    @field_validator("participant_codes")
+    @classmethod
+    def normalize_participant_codes(cls, values: list[str]) -> list[str]:
+        codes = [value.strip().upper() for value in values]
+        if any(not code for code in codes) or len(codes) != len(set(codes)):
+            raise ValueError("Choose each participant only once.")
+        return codes
+
+    @field_validator("subject")
+    @classmethod
+    def normalize_subject(cls, value: str) -> str:
+        subject = value.strip()
+        if "\r" in subject or "\n" in subject:
+            raise ValueError("The subject must be a single line.")
+        return subject
+
+    @field_validator("body")
+    @classmethod
+    def normalize_body(cls, value: str) -> str:
+        body = value.strip()
+        if not body:
+            raise ValueError("Write a message before sending.")
+        return body
 
 
 class TokenResponse(BaseModel):

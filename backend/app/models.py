@@ -12,6 +12,8 @@ class Participant(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     participant_code: Mapped[str] = mapped_column(String(24), unique=True, index=True)
     audience: Mapped[str] = mapped_column(String(32))
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    phone_number: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     responses: Mapped[list["SurveyResponse"]] = relationship(back_populates="participant", cascade="all, delete-orphan")
 
@@ -41,3 +43,18 @@ class Document(Base):
     content_type: Mapped[str] = mapped_column(String(100))
     size_bytes: Mapped[int] = mapped_column(Integer)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class GmailConnection(Base):
+    __tablename__ = "gmail_connections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    encrypted_refresh_token: Mapped[str] = mapped_column(String(2048))
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class GmailOAuthState(Base):
+    __tablename__ = "gmail_oauth_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
